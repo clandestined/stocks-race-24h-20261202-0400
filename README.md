@@ -29,10 +29,11 @@ few, patient trades that clear the cost with room to spare.
 * **Baseline:** the 240-bar (4-hour) simple moving average of the close.
 * **Buy** when the close falls more than **80 bps** below that average
   (`log(close / SMA240) < -0.0080`). Each entry is **50% of equity**,
-  bought in **5 equal tranches 4 bars apart** (averages the fill across
+  bought in **8 equal tranches 2 bars apart** (averages the fill across
   the dip instead of catching one print).
 * **Sell** the whole position when the close rises more than **30 bps**
-  above the average, or after **240 bars** held.
+  above the average, or after **240 bars** held, in **2 tranches
+  1 bar apart**.
 * **No new buys in the last hour** of the window (scored bar ≥ 1380):
   a position opened there has no time to mean-revert before the
   window's final flattening sells it. Pending tranches are cancelled
@@ -44,61 +45,93 @@ few, patient trades that clear the cost with room to spare.
   more than **250 bps in 60 bars**, sell everything and pause new buys
   for 60 bars. The check runs *before* any pending buy tranche is
   sent, so a crash bar never opens a position it liquidates in the
-  same reply.
+  same reply. If the breaker's sell is rejected at the fill (no_bar),
+  the liquidation is **retried on the following bars** while the
+  cooldown runs, instead of leaving the position trapped for the
+  full 60 bars.
+* **Exits before pending buys, one side per bar:** the sell decision
+  runs before any pending buy tranche is sent, and a reply never
+  carries both a buy and a sell of the same symbol — the old order
+  let a final tranche and a sell go out in one reply and left the
+  tranche as an orphan position at a V-bounce peak. Pending tranches
+  are also **cancelled once the price recovers above the sell
+  threshold**: the dip is over, stop buying into the peak.
 * No stop-loss: deep dips that fall further are exactly the ones that
-  revert hardest (adding one lost money in testing). Sells are never
-  split: a split exit sold the second half lower in testing.
+  revert hardest (adding one lost money in testing).
 
 ## Local results (dev window, official `grade-local`)
 
 | metric | value |
 |---|---|
-| Net PnL | **+10.616 USDC** (+1.06%) |
-| Trades | 27 (guardrail ≥ 20 ✓) |
-| Max drawdown | 0.43% (guardrail ≤ 25% ✓) |
+| Net PnL | **+12.491 USDC** (+1.25%) |
+| Trades | 46 (guardrail ≥ 20 ✓) |
+| Max drawdown | 0.47% (guardrail ≤ 25% ✓) |
 | Win rate | 0.80 (4 of 5 round trips) |
-| Fees paid | 4.64 USDC |
-| Net PnL at 2× fees | +5.96 USDC (still positive) |
+| Fees paid | 4.80 USDC |
+| Net PnL at 2× fees | +7.67 USDC (still positive) |
 | Determinism | L1 regrade reproduced byte for byte ✓ |
 
 All five round trips were NVDAX dips bought ~$155–157 and sold
-~$157–159 (+$2.67 to +$3.86 each, one −$1.98). QQQX/SPYX/TSLAX never
-fell 80 bps below their 4-hour average on this window, so they never
-traded — the rule is the same for all four symbols and will catch a
-race-day dip in any of them.
+~$157–159 (+$4.54, +$3.90, +$3.27, +$3.01 each, one −$2.23).
+QQQX/SPYX/TSLAX never fell 80 bps below their 4-hour average on this
+window, so they never traded — the rule is the same for all four
+symbols and will catch a race-day dip in any of them. The symmetric
+TWAP (buy 8 tranches / 2 bars apart, sell 2 tranches / 1 bar apart)
+is what lifts the dev score from +$10.62 / 27 trades: T3's re-spar
+round 2 verified it in the official fill model (+$12.49 / 46 trades,
+bootstrap pass 25.0% → 46.5%).
 
 ## Robustness (offline backtests on the same dev bars)
 
-* First half +7.15 USDC, second half +3.46 USDC (by round-trip close
+* First half +8.44 USDC, second half +4.05 USDC (by round-trip close
   in the full run) — positive in both. As standalone 720-bar windows
-  the halves read +7.15 / −1.16: the second half alone is dominated
+  the halves read +8.44 / −0.74: the second half alone is dominated
   by the single losing trip, a cold-restart artefact, not a regime
   failure.
 * Neighbouring parameters all profit: buy −75/−80/−85/−90 bps with
-  sell +25/+30/+35/+40 bps give +$7.3 to +$13.3 (all 27 trades). The
-  edge is a plateau, not a knife-edge (it does collapse at buy −60
-  bps or sell +50/+60 bps, and at SMA 300 — all avoided by a wide
-  margin).
-* 6-hour blocks: +0.00 / +7.15 / +2.67 / +0.80 USDC.
+  sell +25/+30/+35/+40 bps give +$9.1 to +$14.8 (42–46 trades), and
+  buy splits 7/9, gaps 1/3, sell splits 1/3/4 and sell gap 2 give
+  +$11.1 to +$13.9. The edge is a plateau, not a knife-edge (it does
+  collapse at buy −60 bps or sell +50/+60 bps, and at SMA 300 — all
+  avoided by a wide margin). SELL_SPLIT 3/4 score marginally higher
+  on dev (+$13.15 / +$13.24) but were not adopted: the shipped
+  2-tranche exit is the T3-verified candidate, and the difference is
+  within dev noise.
+* 6-hour blocks: +0.00 / +8.44 / +3.27 / +0.79 USDC.
 * Block bootstrap of the dev bars (60-min blocks resampled with
-  replacement, 200 draws, returns-stitched): 27.0% of resamples pass
-  the full guardrails (PnL > 0 and ≥ 20 trades), 53.0% end profitable;
-  120-min blocks: 23.5% pass, 47.5% profitable. The original bot
-  scored 21.7% / 18.3% on the same draws.
+  replacement, 200 draws, returns-stitched): 49.5% of resamples pass
+  the full guardrails (PnL > 0 and ≥ 20 trades), 54.0% end profitable;
+  120-min blocks: 46.0% pass, 49.0% profitable. The previous commit
+  scored 27.0% / 53.0% and 22.5% / 45.0% on the same draws.
 * 10 synthetic stress regimes (trend ±200 bp/day, vol ×2 / ×0.5,
   flash crash + recovery, +300 bp gap, NVDAX-only crash, shuffled
-  60-min blocks, grind down + vol ×1.5, flat): 6/10 pass, vs 3/10
-  for the original bot. The four failures are the crash regimes
-  (dip-buying into a −400/−500 bp crash loses $14–20 even with the
-  breaker), the halved-vol regime (no dip reaches −80 bps, 0 trades)
-  and the shuffled-blocks regime (12 trades, −$6.40).
+  60-min blocks, grind down + vol ×1.5, flat): 5/10 pass, same count
+  as the previous commit, but every passing regime scores higher
+  (uptrend +10.40, vol ×2 +10.16, gap +9.38, grind +5.02) and the
+  choppy regime now nearly meets the bar (19 trades, −$6.27). The
+  five failures are the crash regimes (dip-buying into a −400/−500 bp
+  crash loses $15–19 even with the breaker), the halved-vol regime
+  (no dip reaches −80 bps, 0 trades), the flat regime (0 trades) and
+  the shuffled-blocks regime.
+* Two live-race bugs found by T3's re-spar round 2 and fixed here,
+  each verified against a synthetic repro of the failure: (1) a
+  same-bar [buy, sell] orphan in a V-bounce and a [buy, buy]
+  double-entry after a no_bar rejection — fixed by deciding exits
+  before pending buys, same-bar buy/sell guards, and cancelling
+  pending buys on recovery; (2) a breaker sell rejected (no_bar)
+  trapping the position for the full 60-bar cooldown — fixed by
+  retrying the liquidation on the following bars (repro: position
+  now exits 2 bars after the trip instead of being locked 60).
+  A latent pend_sell bookkeeping fault found while probing
+  SELL_SPLIT 3 (stale queued sell blocking re-entry) was also fixed;
+  the shipped 2-tranche exit is unaffected (identical action log).
 * A vol-normalized threshold was tested and rejected: nine variants
   (rolling 240-bar return-vol scaling of the buy, and of buy+sell,
   K = 0.5–1.0, plus static per-symbol scaling) all lost money on the
   dev window (−$3.6 to −$11.1). The quiet symbols' whole deviation
   range barely exceeds one round trip's cost, and rescaling destroys
   even the NVDAX leg, so fixed thresholds carry the guardrail margin
-  instead (27 trades vs the 20 minimum).
+  instead (46 trades vs the 20 minimum).
 
 ## Run locally
 

@@ -7,13 +7,14 @@ Long-only, one rule per asset (NVDAX, QQQX, SPYX, TSLAX):
 * Baseline: the 240-bar simple moving average of the close.
 * Buy when the close falls more than 80 bps below that average
   (log(close / SMA240) < -0.0080): a dip against a slow baseline.
-  Each entry is 50% of equity, bought in 5 equal tranches 4 bars apart
+  Each entry is 50% of equity, bought in 8 equal tranches 2 bars apart
   (averages the fill across the dip instead of catching one print).
 * Sell the whole position when the close rises more than 30 bps above
-  the average (log(close / SMA240) > +0.0030), or after 240 bars held.
-  The sell sits 10 bps below the original +40: on the dev window the
-  best reversion peaked at +40.6 bps, so +40 was a knife-edge; +30
-  banks weaker reversions instead of holding them to the timeout.
+  the average (log(close / SMA240) > +0.0030), or after 240 bars held,
+  in 2 tranches 1 bar apart. The sell sits 10 bps below the original
+  +40: on the dev window the best reversion peaked at +40.6 bps, so +40
+  was a knife-edge; +30 banks weaker reversions instead of holding
+  them to the timeout.
 * No new buys in the last hour of the window (scored bar >= 1380):
   a position opened there has no time to mean-revert before the
   window's final flattening sells it. Pending tranches are cancelled
@@ -25,7 +26,16 @@ Long-only, one rule per asset (NVDAX, QQQX, SPYX, TSLAX):
   if any asset falls more than 250 bps in 60 bars, sell everything and
   pause new buys for 60 bars. The check runs BEFORE any pending buy
   tranche is sent, so a crash bar never opens a new position it
-  liquidates in the same reply.
+  liquidates in the same reply. If the breaker's sell is rejected at
+  the fill (no_bar), the liquidation is RETRIED on subsequent bars
+  while the cooldown runs, instead of leaving the position trapped
+  for the full 60 bars.
+* Exits are decided BEFORE pending buy tranches are sent, and a bar
+  never carries both a buy and a sell of the same symbol: the old
+  order let a final tranche and a sell go out in one reply, leaving
+  the tranche as an orphan position at the peak of a V-bounce.
+  Pending tranches are also cancelled once the price has recovered
+  above the sell threshold: the dip is over, stop buying into it.
 
 Why this shape: a full round trip costs ~42 bps (10 bps fee + 5 bps
 slippage + pool impact), so 1-minute momentum scalping bleeds fees on
@@ -33,11 +43,13 @@ every whipsaw (all five house baselines that trade often lose $30-65
 on the dev window). The dev window's moves are slow drifts with
 ~100-200 bps hourly swings, mostly on NVDAX/TSLAX; buying a deep dip
 against a 4-hour average and selling the reversion clears the cost
-with room to spare, while turnover stays low (about 27 trades).
+with room to spare, while turnover stays low (about 46 trades).
 
-Costs are the whole game, so sells are never split (a split exit
-sold the second half lower in testing) and there is no stop-loss:
+Costs are the whole game, so there is no stop-loss:
 deep dips that fall further are exactly the ones that revert hardest.
+Exits are split in 2 only because the second tranche fills one bar
+later at a still-reverting price; buys are split in 8 for the same
+averaging reason.
 
 Robustness (see README): neighbouring buy/sell thresholds all profit
 on the dev window (+$7.3 to +$13.3); the edge is a plateau, not a
@@ -46,7 +58,7 @@ variants (rolling and static per-symbol scaling, buy-only and
 buy+sell) all lost money on the dev window (-$3.6 to -$11.1) — the
 quiet symbols' whole deviation range barely exceeds one round trip's
 cost, and rescaling destroys even the NVDAX leg. Fixed thresholds
-with a 5-tranche split carry the guardrail margin instead.
+with a symmetric 8-tranche buy / 2-tranche sell carry the guardrail margin instead.
 
 Determinism: pure function of the hello + batches. No clock, no
 environment, no randomness, no network. Integer price/sum arithmetic
@@ -66,8 +78,10 @@ BUY_DEV_BPS = -80         # buy when log(close / SMA) < -80 bps
 SELL_DEV_BPS = 30         # sell when log(close / SMA) > +30 bps
 HOLD_MAX_BARS = 240       # or sell after this many bars held
 MAX_WEIGHT_BPS = 5000     # 50% of equity per asset (== caps.max_weight_bps)
-BUY_SPLIT = 5             # tranches per entry
-SPLIT_GAP_BARS = 4        # bars between tranches
+BUY_SPLIT = 8             # tranches per entry
+SPLIT_GAP_BARS = 2        # bars between buy tranches
+SELL_SPLIT = 2            # tranches per exit
+SELL_GAP_BARS = 1         # bars between sell tranches
 LATE_CUTOFF_BAR = 1380    # no new buys once the scored bar reaches this
 BREAKER_DROP_BPS = -250   # 60-bar log drop that trips the circuit breaker
 BREAKER_LOOKBACK = 60     # bars for the breaker drop
@@ -86,6 +100,8 @@ class Bot:
         self.roll = {}         # symbol -> int, sum of the last SMA_BARS closes
         self.entry_seq = {}    # symbol -> seq of the first buy decision
         self.pend_buy = {}     # symbol -> [tranches_left, amount_micro, next_seq]
+        self.pend_sell = {}    # symbol -> [tranches_left, qty_next, next_seq]
+        self.breaker_liquidating = False  # trip sell sent, position may still exist
         self.cool_until = -1   # seq before which no new buys (breaker)
         self.loss_until = {}   # symbol -> seq before which no new buy (after a loss)
         self.min_notional = 1000000
@@ -124,6 +140,11 @@ class Bot:
         # together spend at most the cash held when deciding (the
         # proceeds of its sells never fund a buy of the same reply).
         avail_cash = state.cash
+        # Same-bar guards: a reply never carries both a buy and a sell
+        # of one symbol (a final tranche + a sell in one reply left the
+        # tranche as an orphan position at a V-bounce peak).
+        bought_this_bar = set()
+        sold_this_bar = set()
 
         def _add(order):
             # Never exceed the reply order cap.
@@ -138,9 +159,34 @@ class Bot:
             # rejected at the fill (no_bar) never resets the hold timer.
             if is_loss:
                 self.loss_until[symbol] = seq + LOSS_COOLDOWN_BARS
+            sold_this_bar.add(symbol)
             return _add({"side": "sell", "symbol": symbol,
                          "qty": holding.qty,
                          "max_slippage_bps": MAX_SLIPPAGE_BPS})
+
+        def _sell_split(symbol, holding, is_loss):
+            # Exit in SELL_SPLIT tranches SELL_GAP_BARS apart. The first
+            # tranche goes out now; the rest is queued in pend_sell and
+            # sent unconditionally on its bar (the exit is committed).
+            # A first tranche too small for the minimum notional, or a
+            # failed send, falls back to one whole-position sell.
+            held_qty = holding.qty
+            if SELL_SPLIT <= 1 or held_qty <= 1:
+                return _sell(symbol, holding, is_loss)
+            first = held_qty // 2
+            if state.value(symbol, first) < self.min_notional:
+                return _sell(symbol, holding, is_loss)
+            if not _add({"side": "sell", "symbol": symbol,
+                         "qty": first,
+                         "max_slippage_bps": MAX_SLIPPAGE_BPS}):
+                return False
+            sold_this_bar.add(symbol)
+            if is_loss:
+                self.loss_until[symbol] = seq + LOSS_COOLDOWN_BARS
+            if SELL_SPLIT > 1:
+                self.pend_sell[symbol] = [SELL_SPLIT - 1, held_qty - first,
+                                          seq + SELL_GAP_BARS]
+            return True
 
         # Warm-up guard: orders decided here would be rejected (warmup).
         if state.warming_up:
@@ -162,8 +208,78 @@ class Bot:
                     is_loss = state.value(symbol, holding.qty) < holding.cost
                     _sell(symbol, holding, is_loss)
             self.pend_buy.clear()
+            self.pend_sell.clear()
+            self.breaker_liquidating = True
             self.cool_until = seq + BREAKER_COOLDOWN
             return orders
+        if self.breaker_liquidating:
+            if seq >= self.cool_until:
+                # Cooldown over; the trip's sells have had their chance.
+                self.breaker_liquidating = False
+            elif any(h.qty > 0 for h in state.positions.values()):
+                # The trip's sell was rejected at the fill (no_bar):
+                # RETRY the liquidation on this bar instead of waiting
+                # out the cooldown with the position trapped.
+                for symbol, holding in list(state.positions.items()):
+                    if holding.qty > 0:
+                        is_loss = state.value(symbol, holding.qty) < holding.cost
+                        _sell(symbol, holding, is_loss)
+                return orders
+            else:
+                self.breaker_liquidating = False
+
+        # --- exits BEFORE pending buys (same ordering principle as the
+        # breaker fix, now for the regular exit): a sell decision made
+        # after the last tranche was sent could go out in the same
+        # reply as that tranche and orphan it.
+        # (per-symbol history checks below gate every trade; nothing can
+        # fire before 240 bars of history exist.)
+        for entry in state.hello["symbols"]:
+            symbol = entry["symbol"]
+            hist = self.closes[symbol]
+            if len(hist) < SMA_BARS:
+                continue
+            holding = state.positions.get(symbol)
+            held_qty = holding.qty if holding is not None else 0
+            if held_qty <= 0:
+                # Position gone: any queued sell tranche is stale
+                # (a split that overran the position must never block
+                # the next entry of this symbol).
+                self.pend_sell.pop(symbol, None)
+                continue
+            if symbol in self.pend_buy:
+                # mid-entry: a sell decision waits until tranches finish
+                continue
+            if symbol in self.pend_sell:
+                left, rest, nxt = self.pend_sell[symbol]
+                if seq >= nxt:
+                    # This tranche's share of what is still to sell;
+                    # the last tranche takes everything left.
+                    tranche = rest // left
+                    q = min(tranche, held_qty)
+                    if q <= 0:
+                        q = held_qty
+                    if q > 0:
+                        if _add({"side": "sell", "symbol": symbol,
+                                 "qty": q,
+                                 "max_slippage_bps": MAX_SLIPPAGE_BPS}):
+                            sold_this_bar.add(symbol)
+                    if left - 1 <= 0:
+                        del self.pend_sell[symbol]
+                    else:
+                        self.pend_sell[symbol] = [left - 1, rest - q,
+                                                  seq + SELL_GAP_BARS]
+                continue
+            now = hist[-1]
+            dev = _dev_bps(now, self.roll[symbol], SMA_BARS)
+            stamp = self.entry_seq.get(symbol)
+            if stamp is None:
+                # Held without a stamp (defensive: never crash, re-stamp).
+                self.entry_seq[symbol] = seq
+                continue
+            if dev > SELL_DEV_BPS or seq - stamp >= HOLD_MAX_BARS:
+                is_loss = state.value(symbol, held_qty) < holding.cost
+                _sell_split(symbol, holding, is_loss)
 
         # --- pending buy tranches (from an earlier entry decision) ---
         for symbol in list(self.pend_buy):
@@ -172,6 +288,17 @@ class Bot:
                 # Never send (or keep) a tranche past the late cutoff.
                 del self.pend_buy[symbol]
                 continue
+            hist = self.closes[symbol]
+            if len(hist) >= SMA_BARS:
+                dev = _dev_bps(hist[-1], self.roll[symbol], SMA_BARS)
+                if dev > SELL_DEV_BPS:
+                    # Price has recovered above the sell threshold: the
+                    # dip is over, stop buying tranches into the peak.
+                    del self.pend_buy[symbol]
+                    continue
+            if symbol in sold_this_bar:
+                # Never buy and sell the same symbol in one reply.
+                continue
             if seq >= nxt and seq >= self.cool_until:
                 amt = min(amount, avail_cash, state.weight_room(symbol))
                 if amt >= self.min_notional:
@@ -179,14 +306,13 @@ class Bot:
                              "notional_quote_units": amt,
                              "max_slippage_bps": MAX_SLIPPAGE_BPS}):
                         avail_cash -= amt
+                        bought_this_bar.add(symbol)
                 if left - 1 <= 0:
                     del self.pend_buy[symbol]
                 else:
                     self.pend_buy[symbol] = [left - 1, amount, seq + SPLIT_GAP_BARS]
 
-        # (per-symbol history checks below gate every trade; nothing can
-        # fire before 240 bars of history exist.)
-        # --- per-asset dip / reversion rule ---
+        # --- per-asset dip rule: new entries only ---
         for entry in state.hello["symbols"]:
             symbol = entry["symbol"]
             hist = self.closes[symbol]
@@ -196,49 +322,40 @@ class Bot:
             dev = _dev_bps(now, self.roll[symbol], SMA_BARS)
             holding = state.positions.get(symbol)
             held_qty = holding.qty if holding is not None else 0
-
             if held_qty > 0:
-                if symbol in self.pend_buy:
-                    # mid-entry: a sell decision waits until tranches finish
-                    continue
-                stamp = self.entry_seq.get(symbol)
-                if stamp is None:
-                    # Held without a stamp (defensive: never crash, re-stamp).
-                    self.entry_seq[symbol] = seq
-                    continue
-                if dev > SELL_DEV_BPS or seq - stamp >= HOLD_MAX_BARS:
-                    is_loss = state.value(symbol, held_qty) < holding.cost
-                    _sell(symbol, holding, is_loss)
-                    self.pend_buy.pop(symbol, None)
-            else:
-                # The position is actually gone (and no entry is pending):
-                # only now is the entry stamp cleared. A sell that was
-                # sent but rejected at the fill keeps its stamp, so the
-                # 240-bar hold timer is never reset by a missed bar.
-                if symbol in self.entry_seq and symbol not in self.pend_buy:
-                    self.entry_seq.pop(symbol, None)
-                if symbol in self.pend_buy:
-                    continue
-                if seq < self.cool_until:
-                    continue
-                if seq < self.loss_until.get(symbol, -1):
-                    continue
-                if scored >= LATE_CUTOFF_BAR:
-                    continue
-                if dev < BUY_DEV_BPS:
-                    room = state.weight_room(symbol)
-                    total = min(state.equity * MAX_WEIGHT_BPS // 10000,
-                                avail_cash, room)
-                    if total >= BUY_SPLIT * self.min_notional:
-                        tranche = total // BUY_SPLIT
-                        if _add({"side": "buy", "symbol": symbol,
-                                 "notional_quote_units": tranche,
-                                 "max_slippage_bps": MAX_SLIPPAGE_BPS}):
-                            avail_cash -= tranche
-                            self.entry_seq[symbol] = seq
-                            if BUY_SPLIT > 1:
-                                self.pend_buy[symbol] = [BUY_SPLIT - 1, tranche,
-                                                         seq + SPLIT_GAP_BARS]
+                continue
+            # The position is actually gone (and no entry is pending):
+            # only now is the entry stamp cleared. A sell that was
+            # sent but rejected at the fill keeps its stamp, so the
+            # 240-bar hold timer is never reset by a missed bar.
+            if symbol in self.entry_seq and symbol not in self.pend_buy \
+                    and symbol not in self.pend_sell:
+                self.entry_seq.pop(symbol, None)
+            if symbol in self.pend_buy or symbol in self.pend_sell:
+                continue
+            if symbol in sold_this_bar or symbol in bought_this_bar:
+                continue
+            if seq < self.cool_until:
+                continue
+            if seq < self.loss_until.get(symbol, -1):
+                continue
+            if scored >= LATE_CUTOFF_BAR:
+                continue
+            if dev < BUY_DEV_BPS:
+                room = state.weight_room(symbol)
+                total = min(state.equity * MAX_WEIGHT_BPS // 10000,
+                            avail_cash, room)
+                if total >= BUY_SPLIT * self.min_notional:
+                    tranche = total // BUY_SPLIT
+                    if _add({"side": "buy", "symbol": symbol,
+                             "notional_quote_units": tranche,
+                             "max_slippage_bps": MAX_SLIPPAGE_BPS}):
+                        avail_cash -= tranche
+                        bought_this_bar.add(symbol)
+                        self.entry_seq[symbol] = seq
+                        if BUY_SPLIT > 1:
+                            self.pend_buy[symbol] = [BUY_SPLIT - 1, tranche,
+                                                     seq + SPLIT_GAP_BARS]
         return orders
 
 
